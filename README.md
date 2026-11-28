@@ -78,6 +78,20 @@ each learner and imputation strategy.
   replicates, the same functions are looped over seeds (as in the full
   study); only one replicate is shown here for brevity.
 
+## Note on random seeds
+
+`mice_imputation()`, `missforest_imputation()` and
+`calculate_pcd_value_rubins2_rf()` no longer reset R's random number
+generator by default; the seed set by the calling script (here `set.seed(1)`
+in `reproduce_example.R`) controls the whole replicate. Earlier versions of
+these functions reset the generator to a fixed value on every call
+(`seed = 123` for the two imputation functions, `seed = 1` for the random
+forest), which made the random stream that follows them identical in every
+replicate. The simulations reported in the paper were run with those fixed
+values; pass `seed = 123` / `seed = 1` explicitly to obtain that behaviour.
+`oracle_pcd_mc()` still uses a fixed seed for its Monte Carlo approximation
+but now restores the caller's random number state when it returns.
+
 ## Note on the real-data covariance setting
 
 `generate_simulation_data(cov_type = "real")` reads `cortical_thickness_data.csv`,

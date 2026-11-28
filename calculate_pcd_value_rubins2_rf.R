@@ -2,7 +2,9 @@
 library(randomForest)
 
 calculate_pcd_value_rubins2_rf <- function(train_data_list, test_data, p,
-                                           ntree = 500, nodesize = 5, seed = 1) {
+                                           ntree = 500, nodesize = 5, seed = NULL) {
+  # seed = NULL (default): do not reset R's random number generator inside the
+  # function. The simulations in the paper used seed = 1.
   features <- paste0("X", seq_len(p))
   
   test_data$group <- as.factor(test_data$group)
@@ -22,7 +24,7 @@ calculate_pcd_value_rubins2_rf <- function(train_data_list, test_data, p,
     d_drg <- d[d$group == "drg", c(features, "outcome"), drop = FALSE]
     d_pbo <- d[d$group == "pbo", c(features, "outcome"), drop = FALSE]
     
-    set.seed(seed + i - 1)
+    if (!is.null(seed)) set.seed(seed + i - 1)
     rf_drg <- randomForest::randomForest(outcome ~ ., data = d_drg, ntree = ntree, nodesize = nodesize)
     rf_pbo <- randomForest::randomForest(outcome ~ ., data = d_pbo, ntree = ntree, nodesize = nodesize)
     

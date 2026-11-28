@@ -78,7 +78,10 @@ mean_imputation <- function(data) {
 }
 
 # 4# multiple imputation
-mice_imputation <- function(data, m = 10, maxit = 50, seed = 123) {
+# seed = NA (default): do not reset R's random number generator, so the seed
+# set by the calling script governs every replicate. Pass a number (the
+# simulations in the paper were run with seed = 123) to fix it.
+mice_imputation <- function(data, m = 10, maxit = 50, seed = NA) {
   library(mice)
   
   # Identify predictor variables (X1 to X(p-1))
@@ -148,7 +151,7 @@ mice.impute.ridge <- function(y, ry, x, ridge = 1e-4, ...) {
 
 #5.mice imputation lasso norm
 
-mice_imputation_lasso_norm <- function(data, m = 10, maxit = 50, seed = 123) {
+mice_imputation_lasso_norm <- function(data, m = 10, maxit = 50, seed = NA) {
   library(mice)
   
   # Get number of X columns (exclude the last one Xp used as latent)
@@ -220,7 +223,9 @@ impute_missing_data <- function(data, method) {
 }
 
 # 6. MissForest Imputation
-missforest_imputation <- function(data, maxiter = 10, ntree = 100, seed = 123) {
+# seed = NULL (default): do not reset R's random number generator (see
+# mice_imputation above). The simulations in the paper used seed = 123.
+missforest_imputation <- function(data, maxiter = 10, ntree = 100, seed = NULL) {
   library(missForest)
   
   # Preserve outcome and ID columns
@@ -233,7 +238,7 @@ missforest_imputation <- function(data, maxiter = 10, ntree = 100, seed = 123) {
   # Subset data for imputation
   data_impute <- data[, impute_vars, drop = FALSE]
   
-  set.seed(seed)
+  if (!is.null(seed)) set.seed(seed)
   imputed_result <- missForest(
     data_impute,
     maxiter = maxiter,
