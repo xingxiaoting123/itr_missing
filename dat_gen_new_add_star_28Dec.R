@@ -6,6 +6,7 @@ generate_simulation_data <- function(n = 50,
                                      p = 6, 
                                      sigma_noise1 =3.144761e-1, # control noise-rsquare 1--30, 3--4, 6---1, 9---0.5
                                      sigma_noise2 =3.097618e-1, 
+                                     r2_target = NULL,  # if given: noise SD set so that R^2 = r2_target in each arm
                                      muy1 =0.73, #drg
                                      meandiff = 0.05, #muy2 pbo
                                      rho = 0.3,
@@ -34,6 +35,15 @@ generate_simulation_data <- function(n = 50,
     }
     dat1 <- dat0[, 12:(12 + p - 1)] # max p=214
     psix <- cov(dat1)
+  }
+  # Fixed signal-to-noise ratio (30 Nov 2026): when r2_target is given, the noise
+  # standard deviation of each arm is chosen so that
+  #   beta_j' Psi_x beta_j / (beta_j' Psi_x beta_j + sigma_j^2) = r2_target
+  # in every setting, instead of using one fixed sigma for all p, rho and covariance types.
+  if (!is.null(r2_target)) {
+    stopifnot(r2_target > 0, r2_target < 1)
+    sigma_noise1 <- sqrt(drop(t(beta1) %*% psix %*% beta1) * (1 - r2_target) / r2_target)
+    sigma_noise2 <- sqrt(drop(t(beta2) %*% psix %*% beta2) * (1 - r2_target) / r2_target)
   }
   psixy1 <- psix %*% beta1
   psixy2 <- psix %*% beta2

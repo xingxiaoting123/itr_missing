@@ -33,6 +33,13 @@ complete_case_imputation <- function(data) {
 # ---------------------------------------------------------------------
 N_PRED <- as.integer(Sys.getenv("IMP_NPRED", "10"))   # predictors per incomplete covariate
 
+# Same information for every imputation method (30 Nov 2026): the imputers see
+# the covariates X1 ... Xp only. They do not see the outcome, the potential
+# outcome columns, the treatment arm, or the latent variable that drives MNAR.
+# Set IMP_USE_OUTCOME=1 to let multiple imputation also use the outcome
+# (as in the earlier code); the other methods never use it.
+IMP_USE_OUTCOME <- identical(Sys.getenv("IMP_USE_OUTCOME", "0"), "1")
+
 feature_columns <- function(data) {
   xs <- grep("^X[0-9]+$", names(data), value = TRUE)
   xs <- xs[order(as.integer(sub("^X", "", xs)))]
@@ -84,7 +91,7 @@ mean_imputation <- function(data) {
 
 # 4. Multiple imputation (m completed data sets; pooled by the *_rubins2 functions).
 #    Changed 30 Nov 2026: N_PRED covariate predictors per incomplete covariate
-#    plus the outcome (the outcome was a predictor before as well), and mice's
+#    (the outcome is no longer a predictor unless IMP_USE_OUTCOME=1), and mice's
 #    Bayesian linear regression ("norm") for every dimension. The earlier code
 #    used all covariates as predictors with a ridge constant of 1e-4.
 #    seed = NA (default): do not reset R's random number generator, so the seed
@@ -92,7 +99,7 @@ mean_imputation <- function(data) {
 mice_imputation <- function(data, m = 10, maxit = 20, seed = NA, n_pred = N_PRED) {
   imp <- mice(data, m = m, maxit = maxit, seed = seed, printFlag = FALSE,
               method = make_norm_method(data, "norm"),
-              predictorMatrix = make_topk_predictor_matrix(data, n_pred, use_outcome = TRUE))
+              predictorMatrix = make_topk_predictor_matrix(data, n_pred, use_outcome = IMP_USE_OUTCOME))
   list(imputed_data = complete(imp, action = "long", include = TRUE),
        imputed_data_independent = lapply(seq_len(m), function(i) complete(imp, i)))
 }
@@ -187,29 +194,14 @@ impute_missing_data <- function(data, method) {
 # mice_imputation above). The simulations in the paper used seed = 123.
 missforest_imputation <- function(data, maxiter = 10, ntree = 100, seed = NULL) {
   library(missForest)
-  
-  # Preserve outcome and ID columns
-  outcome_vars <- c("y_pbo", "y_drg", "outcome")
-  exclude_vars <- c("subject", "group", "true_group")
-  
-  # Select numeric predictors for imputation
-  impute_vars <- setdiff(names(data), exclude_vars)
-  
-  # Subset data for imputation
-  data_impute <- data[, impute_vars, drop = FALSE]
-  
+  # Changed 30 Nov 2026: covariates X1 ... Xp only. The earlier code also passed
+  # the outcome, the potential-outcome columns (which encode the arm) and the
+  # latent MNAR variable to the forest.
+  xs <- feature_columns(data)
   if (!is.null(seed)) set.seed(seed)
-  imputed_result <- missForest(
-    data_impute,
-    maxiter = maxiter,
-    ntree = ntree,
-    verbose = TRUE
-  )
-  
-  # Replace the imputed columns in the original dataset
-  data[, impute_vars] <- imputed_result$ximp
-  
-  return(data)
+  imputed_result <- missForest(data[, xs, drop = FALSE], maxiter = maxiter, ntree = ntree, verbose = FALSE)
+  data[, xs] <- imputed_result$ximp
+  data
 }
 
 # 7. Autoencoder / ReMasker Imputation via PyTorch (Python) -- OPTIONAL.

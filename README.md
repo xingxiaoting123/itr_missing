@@ -100,6 +100,18 @@ before the corrections is kept under the git tag `simulations-as-first-run`.
    Single imputation runs 10 chained iterations instead of 1.
 3. **Random seeds.** See the next section.
 
+4. **Same information for every imputation method.** All imputers now see the
+   covariates X1 ... Xp only. Earlier, multiple imputation also used the
+   outcome, and MissForest was given the outcome, the two potential-outcome
+   columns (which encode the treatment arm) and the latent variable that
+   drives MNAR missingness. Set `IMP_USE_OUTCOME=1` to let multiple imputation
+   use the outcome again.
+5. **Signal level.** `generate_simulation_data()` has a new argument
+   `r2_target`: the outcome noise is set so that the outcome-model R-squared
+   equals that value in each arm and in every setting. The main design uses
+   0.9 (the first runs used a fixed noise standard deviation of about 0.31,
+   which gave an R-squared near 0.99 at p = 40).
+
 `check_imputation_accuracy.R` reports, on simulated data where the truth is
 known, the mean absolute error of the imputed values (in covariate standard
 deviations) and their correlation with the column means. For AR(1) with
@@ -108,10 +120,10 @@ rho = 0.5, p = 40, 100 subjects, 50% MAR and 2 replicates:
 | Method | MAE before | MAE after | Correlation with column mean, before | after |
 |---|---|---|---|---|
 | Mean | 0.83 | 0.83 | 1.00 | 1.00 |
-| MissForest | 0.76 | 0.76 | 0.41 | 0.41 |
-| ReMasker | 0.83 | 0.81 | 1.00 | 0.42 |
+| MissForest | 0.76 | 0.76 | 0.41 | 0.40 |
+| ReMasker | 0.83 | 0.82 | 1.00 | 0.57 |
 | Single | 1.33 | 0.99 | 0.09 | 0.06 |
-| Multiple (average of m) | 1.02 | 0.77 | 0.04 | 0.14 |
+| Multiple (average of m) | 1.02 | 0.78 | 0.04 | 0.14 |
 
 Results obtained with the earlier code (tag `simulations-as-first-run`) are
 not comparable with results from this version. The simulation study is being
