@@ -138,6 +138,10 @@ generate_simulation_data <- function(n = 50,
 
 
 oracle_pcd_mc <- function(true_params, n_big = 1e6, seed = 20250813) {
+  # Use a fixed seed for the Monte Carlo oracle, but give the caller's random
+  # number stream back afterwards so the calling simulation is not affected.
+  old_seed <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv()) else NULL
+  on.exit(if (!is.null(old_seed)) assign(".Random.seed", old_seed, envir = globalenv()), add = TRUE)
   set.seed(seed)
   
   Σx <- true_params$psix
