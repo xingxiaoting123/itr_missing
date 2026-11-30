@@ -56,6 +56,8 @@ Paper's own functions (used unchanged):
   single-imputation version and a `_rubins2` version that pools multiple
   imputations by Rubin's rule.
 - `impute_nn.py` — ReMasker (PyTorch), called via `reticulate` (optional).
+- `check_imputation_accuracy.R` — imputation error of each method on
+  simulated data with known truth (see "Corrections to the imputation code").
 
 ## To run
 
@@ -78,6 +80,43 @@ each learner and imputation strategy.
   replicates, the same functions are looped over seeds (as in the full
   study); only one replicate is shown here for brevity.
 
+## Corrections to the imputation code (30 November 2026)
+
+Three problems were found in the imputation code and corrected. The version
+before the corrections is kept under the git tag `simulations-as-first-run`.
+
+1. **ReMasker (`impute_nn.py`).** The re-masked entries entered the loss but
+   were not hidden from the model input, and truly missing entries were
+   trained towards the column mean. The imputed values were therefore, in
+   practice, the column means. Masked entries are now replaced in the input
+   by a learnable mask token and the loss uses re-masked entries only.
+   `remasker_pytorch_imputation()` now passes the covariates only (not the
+   subject id, the outcome or the latent variable) and runs on the CPU.
+2. **Single and multiple imputation.** Each incomplete covariate was regressed
+   on all other covariates. With 100 training subjects and 40 or more
+   covariates these regressions were close to unidentified. Each incomplete
+   covariate is now predicted from the 10 covariates most correlated with it
+   (`IMP_NPRED`); multiple imputation also uses the outcome, as before.
+   Single imputation runs 10 chained iterations instead of 1.
+3. **Random seeds.** See the next section.
+
+`check_imputation_accuracy.R` reports, on simulated data where the truth is
+known, the mean absolute error of the imputed values (in covariate standard
+deviations) and their correlation with the column means. For AR(1) with
+rho = 0.5, p = 40, 100 subjects, 50% MAR and 2 replicates:
+
+| Method | MAE before | MAE after | Correlation with column mean, before | after |
+|---|---|---|---|---|
+| Mean | 0.83 | 0.83 | 1.00 | 1.00 |
+| MissForest | 0.76 | 0.76 | 0.41 | 0.41 |
+| ReMasker | 0.83 | 0.81 | 1.00 | 0.42 |
+| Single | 1.33 | 0.99 | 0.09 | 0.06 |
+| Multiple (average of m) | 1.02 | 0.77 | 0.04 | 0.14 |
+
+Results obtained with the earlier code (tag `simulations-as-first-run`) are
+not comparable with results from this version. The simulation study is being
+rerun with the corrected code.
+
 ## Note on random seeds
 
 `mice_imputation()`, `missforest_imputation()` and
@@ -87,7 +126,7 @@ in `reproduce_example.R`) controls the whole replicate. Earlier versions of
 these functions reset the generator to a fixed value on every call
 (`seed = 123` for the two imputation functions, `seed = 1` for the random
 forest), which made the random stream that follows them identical in every
-replicate. The simulations reported in the paper were run with those fixed
+replicate. The first simulation runs used those fixed
 values; pass `seed = 123` / `seed = 1` explicitly to obtain that behaviour.
 `oracle_pcd_mc()` still uses a fixed seed for its Monte Carlo approximation
 but now restores the caller's random number state when it returns.

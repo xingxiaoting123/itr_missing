@@ -17,55 +17,60 @@ complete_case_imputation <- function(data) {
   return(imputed_data)
 }
 
-# 2. Function for Single Imputation (Fixed Value)
-#single_imputation <- function(data, fixed_value = 0) {
-  # Replace missing values with a fixed value (default is 0)
-#  imputed_data <- data %>% mutate_all(~ifelse(is.na(.), fixed_value, .))
-#  return(imputed_data)
-#}
+# ---------------------------------------------------------------------
+# Helpers for the regression-based imputers (added 30 Nov 2026)
+#
+# Data layout: subject, group, true_group, outcome, (y_drg, y_pbo,) X1 ... Xq.
+# As in the earlier code, the LAST X column is the latent variable that drives
+# MNAR missingness; it is never missing, is not imputed and is not used as a
+# predictor.
+#
+# Each incomplete covariate is predicted from the N_PRED covariates most
+# correlated with it (pairwise-complete absolute correlation). The earlier
+# code regressed each incomplete covariate on ALL other covariates; with 100
+# training subjects and 40 to 85 covariates those regressions were close to
+# unidentified and the imputed values could fall far outside the data range.
+# ---------------------------------------------------------------------
+N_PRED <- as.integer(Sys.getenv("IMP_NPRED", "10"))   # predictors per incomplete covariate
 
+feature_columns <- function(data) {
+  xs <- grep("^X[0-9]+$", names(data), value = TRUE)
+  xs <- xs[order(as.integer(sub("^X", "", xs)))]
+  xs[-length(xs)]                                   # drop the latent (last) X column
+}
 
-# 2. Function for Single Imputation Using Linear Regression via mice package
-single_imputation <- function(data) {
-  
-  library(mice)
-  
-  p <- length(grep("^X", colnames(data), value = TRUE))
-  
-  # Specify variables to exclude from imputation
-  exclude_vars <- c("subject", "group", "true_group", "outcome", paste0("X", p))
-  
-  # Variables to be imputed
-  impute_vars <- setdiff(names(data), exclude_vars)
-  
-  # Create a method vector for mice
-  method <- make.method(data)
-  
-  # Set the imputation method for each variable
-  for (var in names(data)) {
-    if (var %in% exclude_vars) {
-      method[var] <- ""  # Skip imputation for excluded variables
-    } else if (is.numeric(data[[var]])) {
-      method[var] <-  "norm"   # Use linear regression 
-    } else {
-      method[var] <- ""  # Skip non-numeric variables not in exclude_vars
-    }
+make_topk_predictor_matrix <- function(data, n_pred = N_PRED, use_outcome = FALSE) {
+  xs   <- feature_columns(data)
+  pred <- matrix(0, ncol(data), ncol(data), dimnames = list(names(data), names(data)))
+  incomplete <- xs[colSums(is.na(data[, xs, drop = FALSE])) > 0]
+  if (length(incomplete) == 0) return(pred)
+  cm <- suppressWarnings(abs(cor(data[, xs, drop = FALSE], use = "pairwise.complete.obs")))
+  cm[!is.finite(cm)] <- 0
+  for (v in incomplete) {
+    cand <- setdiff(xs, v)
+    top  <- cand[order(cm[v, cand], decreasing = TRUE)][seq_len(min(n_pred, length(cand)))]
+    pred[v, top] <- 1
+    if (use_outcome) pred[v, "outcome"] <- 1
   }
-  
-  # Create a predictor matrix
-  pred <- make.predictorMatrix(data)
-  
-  # Exclude variables from being used as predictors
-  pred[, exclude_vars] <- 0  # Exclude these variables as predictors
-  pred[exclude_vars, ] <- 0  # Exclude these variables from being imputed
-  
-  # Perform single imputation using mice with m = 1 and maxit = 1
-  imputed_data <- mice(data, method = method, predictorMatrix = pred, m = 1, maxit = 1, printFlag = FALSE)
-  #browser()
-  # Extract the completed dataset
-  completed_data <- complete(imputed_data, action = 1)
-  
-  return(completed_data)
+  pred
+}
+
+make_norm_method <- function(data, method = "norm") {
+  meth <- setNames(rep("", ncol(data)), names(data))
+  xs <- feature_columns(data)
+  meth[xs[colSums(is.na(data[, xs, drop = FALSE])) > 0]] <- method
+  meth
+}
+
+# 2. Single imputation: one stochastic regression imputation (mice, "norm").
+#    Changed 30 Nov 2026: N_PRED predictors per covariate (see above) and 10
+#    chained iterations instead of 1, because predictors can be incomplete.
+#    The outcome is not used as a predictor, as before.
+single_imputation <- function(data, maxit = 10, n_pred = N_PRED) {
+  imp <- mice(data, m = 1, maxit = maxit, printFlag = FALSE,
+              method = make_norm_method(data, "norm"),
+              predictorMatrix = make_topk_predictor_matrix(data, n_pred, use_outcome = FALSE))
+  complete(imp, action = 1)
 }
 
 
@@ -77,68 +82,23 @@ mean_imputation <- function(data) {
   return(imputed_data)
 }
 
-# 4# multiple imputation
-# seed = NA (default): do not reset R's random number generator, so the seed
-# set by the calling script governs every replicate. Pass a number (the
-# simulations in the paper were run with seed = 123) to fix it.
-mice_imputation <- function(data, m = 10, maxit = 50, seed = NA) {
-  library(mice)
-  
-  # Identify predictor variables (X1 to X(p-1))
-  p <- length(grep("^X", colnames(data), value = TRUE))
-  vars_to_impute <- c(paste0("X", 1:(p)), "outcome")
-  
-  # Build predictor matrix
-  pred_matrix <- make.predictorMatrix(data)
-  pred_matrix[, c("subject", "group", "true_group", paste0("X", p))] <- 0
-  pred_matrix[c("subject", "group", "true_group", paste0("X", p)), ] <- 0
-  
-  # Set imputation method
-  meth <- make.method(data)
-  meth[c("subject", "group", "true_group", paste0("X", p))] <- ""
-  # Adaptive method choice
-  if (p <= 20) {
-    meth[vars_to_impute] <- "norm.nob"
-    ridge_penalty <- 0
-  } else {
-    meth[vars_to_impute] <- "ridge"
-    ridge_penalty <- 1e-4
-  }
-  
-  # Run MICE
-  mice_result <- mice(
-    data = data,
-    m = m,
-    maxit = maxit,
-    method = meth,
-    seed = seed,
-    ridge = ridge_penalty,
-    predictorMatrix = pred_matrix,
-    printFlag = FALSE)  # July 4th change to meth[vars_to_impute] <- "norm.nob", previous is "norm" there will be error   x has missing values; consider using makeX() to impute them
-  
-  # Extract imputed datasets
-  imputed_data_independent <- lapply(1:m, function(i) complete(mice_result, i))
-  
-  # Final safety check: forcefully fill any residual NAs using mean imputation
-  
-  # imputed_data_independent <- lapply(imputed_data_independent, function(df) {
-  #   df[] <- lapply(df, function(col) {
-  #     if (is.numeric(col) && anyNA(col)) {
-  #       col[is.na(col)] <- mean(col, na.rm = TRUE)
-  #     }
-  #     return(col)
-  #   })
-  #   return(df)
-  # })
-  
-  # Return both long and list formats
-  return(list(
-    imputed_data = complete(mice_result, action = "long", include = TRUE),
-    imputed_data_independent = imputed_data_independent
-  ))
+# 4. Multiple imputation (m completed data sets; pooled by the *_rubins2 functions).
+#    Changed 30 Nov 2026: N_PRED covariate predictors per incomplete covariate
+#    plus the outcome (the outcome was a predictor before as well), and mice's
+#    Bayesian linear regression ("norm") for every dimension. The earlier code
+#    used all covariates as predictors with a ridge constant of 1e-4.
+#    seed = NA (default): do not reset R's random number generator, so the seed
+#    set by the calling script governs every replicate.
+mice_imputation <- function(data, m = 10, maxit = 20, seed = NA, n_pred = N_PRED) {
+  imp <- mice(data, m = m, maxit = maxit, seed = seed, printFlag = FALSE,
+              method = make_norm_method(data, "norm"),
+              predictorMatrix = make_topk_predictor_matrix(data, n_pred, use_outcome = TRUE))
+  list(imputed_data = complete(imp, action = "long", include = TRUE),
+       imputed_data_independent = lapply(seq_len(m), function(i) complete(imp, i)))
 }
 
 
+# Not used (kept from the earlier file).
 mice.impute.ridge <- function(y, ry, x, ridge = 1e-4, ...) {
   x <- cbind(1, as.matrix(x))  # Add intercept
   xtx <- t(x[ry, ]) %*% x[ry, ]
@@ -278,16 +238,19 @@ autoencoder_pytorch_imputation <- function(data, epochs = 50L) {
 }
 
 # 8. ReMasker (Transformer) Imputation via PyTorch
-remasker_pytorch_imputation <- function(data, epochs = 100L, mask_prob = 0.15) {
+#    Changed 30 Nov 2026: uses the corrected impute_with_remasker() (see the
+#    header of impute_nn.py); only the covariates X1 ... X(q-1) are passed
+#    (not subject id, outcome or the latent variable); runs on the CPU; the
+#    network seed is drawn from R's generator, so the replicate seed governs it.
+remasker_pytorch_imputation <- function(data,
+                                        epochs    = as.integer(Sys.getenv("REMASKER_EPOCHS", "300")),
+                                        mask_prob = as.numeric(Sys.getenv("REMASKER_MASK", "0.3")),
+                                        seed      = sample.int(.Machine$integer.max, 1)) {
   data <- as.data.frame(data)
-  
-  imputed_df <- impute_with_remasker(
-    data,
-    epochs = as.integer(epochs),
-    mask_prob = as.numeric(mask_prob)
-  )
-  
-  imputed_df <- as.data.frame(imputed_df)
-  return(imputed_df)
+  xs   <- feature_columns(data)
+  out  <- impute_with_remasker(data[, xs, drop = FALSE],
+                               epochs = as.integer(epochs), mask_prob = as.numeric(mask_prob),
+                               seed = as.integer(seed), device = "cpu")
+  data[, xs] <- as.data.frame(out)[, xs]
+  data
 }
-

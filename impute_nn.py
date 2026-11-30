@@ -1,4 +1,21 @@
-import math
+# =====================================================================
+# impute_nn.py -- neural-network imputers called from R through reticulate.
+#
+#   impute_with_remasker()     masked-autoencoding transformer (ReMasker style)
+#   impute_with_autoencoder()  plain autoencoder (not used in the paper)
+#
+# Corrected 30 Nov 2026. In the earlier version (git tag
+# "simulations-as-first-run") the re-masked entries entered the loss but were
+# NOT hidden from the model input, and truly missing entries (input 0 = column
+# mean after standardisation) were trained towards a target of 0. The network
+# therefore returned, in practice, the column mean: the method labelled
+# ReMasker behaved like mean imputation. Here
+#   * masked entries (missing + re-masked) are replaced in the INPUT by a
+#     learnable mask token, so they must be predicted from the other variables;
+#   * the loss uses re-masked entries only (their true value is known);
+#   * a new random re-mask is drawn for every batch;
+#   * there is a seed argument, and the device defaults to the CPU.
+# =====================================================================
 import typing as T
 import numpy as np
 import pandas as pd
@@ -6,34 +23,90 @@ import torch
 from torch import nn
 from torch.utils.data import Dataset, DataLoader
 
-# --------------------------
-# Utilities
-# --------------------------
+
 def _select_numeric(df: pd.DataFrame) -> T.Tuple[pd.DataFrame, pd.Index]:
     num_cols = df.select_dtypes(include=[np.number]).columns
     return df[num_cols].copy(), num_cols
 
-def _standardize(df_num: pd.DataFrame) -> T.Tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    means = df_num.mean(skipna=True).to_numpy(dtype=np.float32)
-    stds = df_num.std(skipna=True).replace(0, 1.0).to_numpy(dtype=np.float32)
-    arr = df_num.to_numpy(dtype=np.float32)
 
-    # Make a copy and fill only observed entries
-    arr_std = np.zeros_like(arr)
-    for j in range(arr.shape[1]):
-        col = arr[:, j]
-        obs = ~np.isnan(col)
-        arr_std[obs, j] = (col[obs] - means[j]) / stds[j]
-        arr_std[~obs, j] = np.nan
+def _standardize(df_num: pd.DataFrame):
+    arr = df_num.to_numpy(dtype=np.float64)
+    means = np.nanmean(arr, axis=0)
+    stds = np.nanstd(arr, axis=0, ddof=1)
+    stds[~np.isfinite(stds) | (stds == 0)] = 1.0
+    with np.errstate(invalid="ignore"):          # NaN (missing) cells stay NaN
+        std_arr = ((arr - means) / stds).astype(np.float32)
+    return std_arr, means, stds
 
-    return pd.DataFrame(arr_std, columns=df_num.columns, index=df_num.index), means, stds
 
-def _destandardize(arr: np.ndarray, means: np.ndarray, stds: np.ndarray) -> np.ndarray:
-    return arr * stds[np.newaxis, :] + means[np.newaxis, :]
+class RemaskerTransformer(nn.Module):
+    def __init__(self, d_in: int, d_model: int = 64, nhead: int = 4,
+                 num_layers: int = 2, dim_feedforward: int = 128, dropout: float = 0.1):
+        super().__init__()
+        self.value_embed = nn.Linear(1, d_model)
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.pos_embed = nn.Parameter(torch.randn(1, d_in, d_model) * 0.02)
+        layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead,
+                                           dim_feedforward=dim_feedforward,
+                                           dropout=dropout, batch_first=True)
+        self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
+        self.head = nn.Linear(d_model, 1)
 
-# --------------------------
-# Dataset
-# --------------------------
+    def forward(self, x: torch.Tensor, masked: torch.Tensor) -> torch.Tensor:
+        # x: (B, D) values (anything at masked positions); masked: (B, D) bool
+        h = self.value_embed(x.unsqueeze(-1))
+        h = torch.where(masked.unsqueeze(-1), self.mask_token.expand_as(h), h)
+        h = self.encoder(h + self.pos_embed)
+        return self.head(h).squeeze(-1)
+
+
+def impute_with_remasker(df: pd.DataFrame, epochs: int = 300, batch_size: int = 32,
+                         lr: float = 1e-3, mask_prob: float = 0.3,
+                         d_model: int = 64, nhead: int = 4, num_layers: int = 2,
+                         dim_feedforward: int = 128, weight_decay: float = 1e-2,
+                         seed: T.Optional[int] = None, device: str = "cpu") -> pd.DataFrame:
+    if seed is not None:
+        torch.manual_seed(int(seed))
+    df = df.copy()
+    df_num, num_cols = _select_numeric(df)
+    if len(num_cols) == 0 or not df_num.isna().to_numpy().any():
+        return df
+
+    X_std, means, stds = _standardize(df_num)
+    obs = ~np.isnan(X_std)
+    X = torch.tensor(np.nan_to_num(X_std, nan=0.0), dtype=torch.float32, device=device)
+    O = torch.tensor(obs, dtype=torch.bool, device=device)
+    n = X.shape[0]
+
+    model = RemaskerTransformer(X.shape[1], d_model, nhead, num_layers, dim_feedforward).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    model.train()
+    for _ in range(int(epochs)):
+        perm = torch.randperm(n, device=device)
+        for start in range(0, n, int(batch_size)):
+            idx = perm[start:start + int(batch_size)]
+            xb, ob = X[idx], O[idx]
+            remask = (torch.rand(xb.shape, device=device) < mask_prob) & ob   # hide some observed
+            if not remask.any():
+                continue
+            pred = model(xb, remask | ~ob)                                    # hidden from input
+            loss = ((pred - xb) ** 2)[remask].mean()                          # known targets only
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        pred = model(X, ~O).cpu().numpy()
+    X_out = X_std.copy()
+    X_out[~obs] = pred[~obs]
+    df[num_cols] = X_out.astype(np.float64) * stds + means
+    return df
+
+
+# ---------------------------------------------------------------------
+# Plain autoencoder (kept from the earlier file; not used in the paper)
+# ---------------------------------------------------------------------
 class TabularMaskDataset(Dataset):
     def __init__(self, X: np.ndarray, mask_prob: float = 0.15, for_remasker: bool = True):
         self.X = X.astype(np.float32)
@@ -58,9 +131,7 @@ class TabularMaskDataset(Dataset):
             torch.tensor(addl_mask, dtype=torch.float32),
         )
 
-# --------------------------
-# Models
-# --------------------------
+
 class Autoencoder(nn.Module):
     def __init__(self, d_in: int, hidden: T.Tuple[int, ...] = (128, 64, 32)):
         super().__init__()
@@ -83,28 +154,6 @@ class Autoencoder(nn.Module):
         out = self.decoder(z)
         return out
 
-class RemaskerTransformer(nn.Module):
-    def __init__(self, d_in: int, d_model: int = 128, nhead: int = 8, num_layers: int = 4, dim_feedforward: int = 256):
-        super().__init__()
-        self.d_in = d_in
-        self.value_embed = nn.Linear(1, d_model)
-        self.pos_embed = nn.Parameter(torch.randn(1, d_in, d_model) * 0.02)
-        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead,
-                                                   dim_feedforward=dim_feedforward, batch_first=True)
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(d_model, 1)
-
-    def forward(self, x):
-        B, D = x.shape
-        x_tok = x.view(B, D, 1)
-        h = self.value_embed(x_tok) + self.pos_embed[:, :D, :]
-        h = self.encoder(h)
-        out = self.head(h).squeeze(-1)
-        return out
-
-# --------------------------
-# Training & Imputation
-# --------------------------
 def _masked_mse(pred, target, mask):
     denom = torch.clamp(mask.sum(), min=1.0)
     return ((pred - target) ** 2 * mask).sum() / denom
@@ -123,63 +172,18 @@ def _train_autoencoder(X: np.ndarray, epochs=200, batch_size=64, lr=1e-3, device
             opt.zero_grad(); loss.backward(); opt.step()
     return model
 
-def _train_remasker(X: np.ndarray, epochs=300, batch_size=64, lr=1e-3, mask_prob=0.15, device="cpu",
-                    d_model=128, nhead=8, num_layers=4, dim_feedforward=256):
-    model = RemaskerTransformer(d_in=X.shape[1], d_model=d_model, nhead=nhead,
-                                num_layers=num_layers, dim_feedforward=dim_feedforward).to(device)
-    ds = TabularMaskDataset(X, mask_prob=mask_prob, for_remasker=True)
-    dl = DataLoader(ds, batch_size=batch_size, shuffle=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr)
-    model.train()
-    for _ in range(epochs):
-        for xb, obs, addl in dl:
-            xb, obs, addl = xb.to(device), obs.to(device), addl.to(device)
-            with torch.no_grad():
-                target = xb.clone()
-            train_mask = torch.clamp((1.0 - obs) + addl, 0, 1)
-            pred = model(xb)
-            loss = _masked_mse(pred, target, train_mask)
-            opt.zero_grad(); loss.backward(); opt.step()
-    return model
 
-def _impute_with_model(model: nn.Module, X_std: np.ndarray, means: np.ndarray, stds: np.ndarray, device="cpu") -> np.ndarray:
+def impute_with_autoencoder(df: pd.DataFrame, epochs=200, batch_size=64, lr=1e-3, device: str = "cpu"):
+    df = df.copy()
+    df_num, num_cols = _select_numeric(df)
+    if len(num_cols) == 0 or not df_num.isna().to_numpy().any():
+        return df
+    X_std, means, stds = _standardize(df_num)
+    model = _train_autoencoder(X_std, int(epochs), int(batch_size), lr, device)
     model.eval()
     with torch.no_grad():
-        xb = torch.tensor(np.nan_to_num(X_std, nan=0.0), dtype=torch.float32, device=device)
-        pred_std = model(xb).cpu().numpy()
+        pred = model(torch.tensor(np.nan_to_num(X_std, nan=0.0), dtype=torch.float32, device=device)).cpu().numpy()
     obs = ~np.isnan(X_std)
-    X_completed_std = X_std.copy()
-    X_completed_std[~obs] = pred_std[~obs]
-    return _destandardize(X_completed_std, means, stds)
-
-# --------------------------
-# Public API
-# --------------------------
-def impute_with_autoencoder(df: pd.DataFrame, epochs=200, batch_size=64, lr=1e-3, device=None):
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    df = df.copy()
-    df_num, num_cols = _select_numeric(df)
-    if len(num_cols) == 0:
-        return df
-    df_std, means, stds = _standardize(df_num)
-    X_std = df_std.to_numpy(dtype=np.float32)
-    model = _train_autoencoder(X_std, epochs, batch_size, lr, device)
-    X_imp = _impute_with_model(model, X_std, means, stds, device)
-    df[num_cols] = X_imp
+    X_out = X_std.copy(); X_out[~obs] = pred[~obs]
+    df[num_cols] = X_out.astype(np.float64) * stds + means
     return df
-
-def impute_with_remasker(df: pd.DataFrame, epochs=300, batch_size=64, lr=1e-3, mask_prob=0.15,
-                         d_model=128, nhead=8, num_layers=4, dim_feedforward=256, device=None):
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    df = df.copy()
-    df_num, num_cols = _select_numeric(df)
-    if len(num_cols) == 0:
-        return df
-    df_std, means, stds = _standardize(df_num)
-    X_std = df_std.to_numpy(dtype=np.float32)
-    model = _train_remasker(X_std, epochs, batch_size, lr, mask_prob, device,
-                            d_model, nhead, num_layers, dim_feedforward)
-    X_imp = _impute_with_model(model, X_std, means, stds, device)
-    df[num_cols] = X_imp
-    return df
-
