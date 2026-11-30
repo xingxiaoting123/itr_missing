@@ -36,7 +36,8 @@ beta2 <- matrix(rnorm(p + 1, mean = -0.3, sd = 5), ncol = 1)
 
 ## ---- 1. generate one complete dataset (p+1: last column is the latent) ----
 full <- generate_simulation_data(n = n_train + n_test, p = p + 1, rho = rho,
-                                 cov_type = cov_type, beta1 = beta1, beta2 = beta2)$data
+                                 cov_type = cov_type, beta1 = beta1, beta2 = beta2,
+                                 r2_target = 0.9)$data   # outcome-model R^2 = 0.9, as in the main design
 idx        <- sample(seq_len(nrow(full)), 2 * n_train)
 train_data <- full[idx, ]
 test_data  <- full[-idx, ]
